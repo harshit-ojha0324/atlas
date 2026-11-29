@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
 import useLive from './useLive';
 import { BACKENDS } from '../services/api';
@@ -23,20 +23,45 @@ claude mcp add --transport http atlas http://localhost:8090/mcp`;
 
 function Code({ label, text }) {
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const timer = useRef(null);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
   const copy = async () => {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    clearTimeout(timer.current);
+    setCopied(false);
+    setCopyFailed(false);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      timer.current = setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopyFailed(true);
+    }
   };
   return (
-    <div className="code">
-      <pre tabIndex={0} aria-label={label}>
-        <code>{text}</code>
-      </pre>
-      <button type="button" className="icon-button" onClick={copy} aria-label={`Copy ${label}`}>
-        {copied ? <Check size={16} /> : <Copy size={16} />}
-      </button>
-    </div>
+    <>
+      <div className="code">
+        <pre tabIndex={0} aria-label={label}>
+          <code>{text}</code>
+        </pre>
+        <button
+          type="button"
+          className={copied ? 'icon-button copied' : 'icon-button'}
+          onClick={copy}
+          aria-label={copied ? `Copied ${label}` : `Copy ${label}`}
+          title={copied ? 'Copied' : `Copy ${label}`}
+        >
+          {copied ? <Check size={16} /> : <Copy size={16} />}
+        </button>
+      </div>
+      {copyFailed && (
+        <p className="notice error" role="alert">
+          Couldn’t copy {label}. Select the code above and copy it manually.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -79,7 +104,12 @@ function Gateway({ active }) {
   const count = (n) => (n == null ? '—' : n.toLocaleString());
   const query = data?.rate_limits?.query;
   const upload = data?.rate_limits?.upload;
-  const unknownFrom = (source) => (data ? `${source} didn’t answer, so this is unknown.` : 'Loading…');
+  const unknownFrom = (source) =>
+    data
+      ? `${source} didn’t answer, so this is unknown.`
+      : failed
+        ? 'Atlas didn’t answer, so this is unknown.'
+        : 'Loading…';
 
   const askExample = `curl ${window.location.origin}/ask \\
   -H "X-API-Key: $ATLAS_API_KEY" \\
@@ -97,7 +127,9 @@ function Gateway({ active }) {
       </div>
       {failed && (
         <p className="notice error" role="alert">
-          This page couldn’t be refreshed. The numbers below may be out of date.
+          {data
+            ? 'This page couldn’t be refreshed. The numbers below may be out of date.'
+            : 'This page couldn’t be loaded. Values are unknown. Retrying automatically.'}
         </p>
       )}
 

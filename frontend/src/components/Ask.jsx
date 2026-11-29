@@ -5,11 +5,14 @@ import {
   ArrowUp,
   ArrowUpRight,
   BookOpen,
+  Check,
   Compass,
+  Copy,
   FileText,
   Layers,
   Loader,
   Plus,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
@@ -131,15 +134,34 @@ function Turn({ turn }) {
   const copy = useCopy();
   const [followed, setFollowed] = useState(null); // the citation last followed: { n, from }
   const [hinted, setHinted] = useState(null); // the citation under the pointer or focus
+  const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [evidenceOpen] = useState(() => pro && window.matchMedia(SIDE_BY_SIDE).matches);
   const sourcesRef = useRef(null);
+  const copyTimer = useRef(null);
   // Beside the answer, 'nearest' moves the sources without pulling the answer away.
   const block = pro ? 'nearest' : 'center';
 
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  const copyAnswer = async () => {
+    setCopyFailed(false);
+    try {
+      await navigator.clipboard.writeText(turn.answer);
+      setCopied(true);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
+      setCopyFailed(true);
+    }
+  };
+
   const follow = (n, from) => {
-    const source = sourcesRef.current.querySelectorAll('details')[n - 1];
+    const source = sourcesRef.current?.querySelectorAll('details')[n - 1];
+    if (!source) return;
     source.open = true;
-    source.querySelector('summary').focus({ preventScroll: true });
+    source.querySelector('summary')?.focus({ preventScroll: true });
     source.scrollIntoView({ behavior: scrollBehavior(), block });
     setFollowed({ n, from });
   };
@@ -264,12 +286,31 @@ function Turn({ turn }) {
             </div>
           )}
 
-          {turn.backend && (
-            <p className="answered-by">
-              {turn.backend === 'cache'
-                ? 'Answered from cache'
-                : `Answered by ${BACKENDS[turn.backend] ?? turn.backend}`}
-            </p>
+          {(turn.backend || !turn.error) && (
+            <div className="turn-footer">
+              {turn.backend && (
+                <p className="answered-by">
+                  {turn.backend === 'cache'
+                    ? 'Answered from cache'
+                    : `Answered by ${BACKENDS[turn.backend] ?? turn.backend}`}
+                </p>
+              )}
+              {!turn.error && turn.answer && (
+                <button
+                  type="button"
+                  className={copied ? 'copy-answer copied' : 'copy-answer'}
+                  onClick={copyAnswer}
+                  aria-label={copied ? 'Answer copied' : 'Copy answer'}
+                  title={copied ? 'Copied' : 'Copy answer'}
+                >
+                  {copied ? <Check size={14} /> : <Copy size={14} />}
+                  <span>{copied ? 'Copied' : 'Copy'}</span>
+                </button>
+              )}
+            </div>
+          )}
+          {copyFailed && (
+            <p className="notice error" role="alert">Copy failed. Select the answer text and copy it manually.</p>
           )}
         </>
       )}
@@ -284,6 +325,7 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
   const [input, setInput] = useState('');
   const threadRef = useRef(null);
   const inputRef = useRef(null);
+  const submitLock = useRef(false);
   const busy = turns.some((t) => t.pending);
   const unfinished = STARTERS.some(([, , , starter]) => input === starter); // a card's starter, no topic yet
 
@@ -299,7 +341,8 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
   const handleSubmit = async (e) => {
     e.preventDefault();
     const question = input.trim();
-    if (!question || busy || readyCount === 0) return;
+    if (!question || unfinished || submitLock.current || busy || loading || readyCount === 0) return;
+    submitLock.current = true;
 
     // earlier turns let a follow-up ("and for contractors?") be understood
     const history = turns
@@ -337,6 +380,7 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
       };
     }
     setTurns((prev) => [...prev.slice(0, -1), done]);
+    submitLock.current = false;
   };
 
   // Focus stays in the composer, so answers are read out from a region that is
@@ -348,12 +392,23 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
       ? 'Reading your documents…'
       : `Answer ready. ${last.answer.replace(new RegExp(`\\s*${CITATION.source}`, 'g'), '').replace(/[*`#]/g, '')}`;
 
+  const processing = documents.some((doc) => doc.status === 'pending');
   const firstDocument = !readyCount && loaded && (
     <div className="first-document">
       <BookOpen size={18} />
       <div>
-        <strong>{copy.noDocuments}</strong>
-        <span>Add your first PDF, then ask about it.</span>
+        <strong>
+          {!documents.length
+            ? copy.noDocuments
+            : processing ? 'Your documents are processing' : 'Your documents need attention'}
+        </strong>
+        <span>
+          {!documents.length
+            ? 'Add your first PDF, then ask about it.'
+            : processing
+              ? 'You can ask as soon as a document is ready. Progress updates automatically.'
+              : 'Open the library to review processing errors and upload a readable PDF.'}
+        </span>
       </div>
       <button className="text-button" onClick={onOpenLibrary}>
         Open library <ArrowRight size={16} />
@@ -417,13 +472,31 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
     </section>
   );
 
+  const resetThread = () => {
+    if (busy) return;
+    setTurns([]);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
   const thread = (
     <div className="thread" aria-busy={busy} ref={threadRef}>
       <div className="thread-heading">
         <h1>{copy.threadTitle}</h1>
-        <span>
-          {turns.length} question{turns.length !== 1 ? 's' : ''}
-        </span>
+        <div className="thread-actions">
+          <span>
+            {turns.length} question{turns.length !== 1 ? 's' : ''}
+          </span>
+          <button
+            type="button"
+            className="thread-reset"
+            onClick={resetThread}
+            disabled={busy}
+            aria-label="New conversation"
+          >
+            <RotateCcw size={14} />
+            <span>New</span>
+          </button>
+        </div>
       </div>
       {turns.map((t, i) => (
         <Turn key={i} turn={t} />
@@ -450,7 +523,11 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
                   ? 'Your library isn’t available right now'
                   : readyCount
                     ? 'Ask your documents…'
-                    : 'Add a PDF to your library first'
+                    : processing
+                      ? 'Waiting for your documents to be ready…'
+                      : documents.length
+                        ? 'Review document errors in your library'
+                        : 'Add a PDF to your library first'
             }
             disabled={readyCount === 0 || loading}
           />

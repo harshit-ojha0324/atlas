@@ -39,7 +39,9 @@ function Library({ documents, onChange, loading, loaded }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const fileInput = useRef(null);
+  const searchInput = useRef(null);
   const uploadLock = useRef(false);
+  const deleteLock = useRef(false);
   const filtered = documents.filter(
     (doc) =>
       doc.name.toLowerCase().includes(query.toLowerCase()) && (filter === 'all' || doc.status === filter),
@@ -49,7 +51,7 @@ function Library({ documents, onChange, loading, loaded }) {
     e.preventDefault();
     e.stopPropagation();
     if (e.type === 'dragenter' || e.type === 'dragover') setDragActive(true);
-    else if (e.type === 'dragleave') setDragActive(false);
+    else if (e.type === 'dragleave' && !e.currentTarget.contains(e.relatedTarget)) setDragActive(false);
   };
 
   const handleDrop = (e) => {
@@ -79,7 +81,7 @@ function Library({ documents, onChange, loading, loaded }) {
         type: 'ok',
         text:
           doc.status === 'pending'
-            ? `Uploaded “${file.name}”. It will be ready to ask about in a moment.`
+            ? `Uploaded “${file.name}”. Check its processing status below.`
             : `“${file.name}” is already in your library.`,
       });
       onChange();
@@ -92,15 +94,19 @@ function Library({ documents, onChange, loading, loaded }) {
   };
 
   const remove = async (doc) => {
+    if (deleteLock.current) return;
     if (!window.confirm(`Delete “${doc.name}” from your library?`)) return;
+    deleteLock.current = true;
     setDeletingId(doc.id);
+    setNotice(null);
     try {
       await api(`/documents/${doc.id}`, { method: 'DELETE' });
       setNotice({ type: 'ok', text: `Deleted “${doc.name}”.` });
-      onChange();
+      await onChange();
     } catch (error) {
       setNotice({ type: 'error', text: error.detail || `“${doc.name}” couldn’t be deleted. Try again.` });
     } finally {
+      deleteLock.current = false;
       setDeletingId(null);
     }
   };
@@ -157,7 +163,8 @@ function Library({ documents, onChange, loading, loaded }) {
           <h2 id="guide-title">What happens to a PDF</h2>
           <ol>
             <li>
-              <strong>Queued</strong> in your workspace’s own stream, so another tenant’s backlog can’t delay it.
+              <strong>Queued</strong> in your workspace’s own stream. Workers take turns between workspaces,
+              finishing each document before moving on.
             </li>
             <li>
               <strong>Processed</strong> by a worker: parsed, split into passages and embedded locally.
@@ -186,11 +193,25 @@ function Library({ documents, onChange, loading, loaded }) {
           <label className="search-field">
             <Search size={15} />
             <input
+              ref={searchInput}
               aria-label="Search documents"
               placeholder="Find a document…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+            {query && (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="Clear search"
+                onClick={() => {
+                  setQuery('');
+                  searchInput.current?.focus();
+                }}
+              >
+                <X size={14} />
+              </button>
+            )}
           </label>
           {pro ? (
             <div className="filter-pills" role="group" aria-label="Filter by status">
@@ -290,7 +311,7 @@ function Library({ documents, onChange, loading, loaded }) {
                 <button
                   className="delete"
                   onClick={() => remove(doc)}
-                  disabled={deletingId === doc.id}
+                  disabled={deletingId !== null}
                   aria-label={`Delete ${doc.name}`}
                   title="Delete"
                 >

@@ -405,7 +405,7 @@ async function noOverflow(page, label) {
     await visible(page, 'Upload service unavailable.');
     uploadError = false;
     await file.setInputFiles(pdf);
-    await visible(page, 'Uploaded “New research.pdf”. It will be ready to ask about in a moment.');
+    await visible(page, 'Uploaded “New research.pdf”. Check its processing status below.');
     await page
       .locator('.doc')
       .filter({ hasText: 'New research.pdf' })
@@ -759,9 +759,11 @@ async function noOverflow(page, label) {
     check((await fresh.locator('.stage').count()) === 0, 'a new tab starts on the professional theme');
     // A tab opened before a rebuild: the titan's chunk name is gone the first time.
     let chunkMisses = 0;
-    await fresh.route(/TitanWorld/, (route) =>
-      chunkMisses++ ? route.continue() : route.fulfill({ status: 404, body: '{"detail":"Not Found"}' }),
-    );
+    await fresh.route(/TitanWorld/, (route) => {
+      // Production builds also fetch a TitanWorld CSS asset; fail only the module.
+      if (route.request().resourceType() !== 'script') return route.continue();
+      return chunkMisses++ ? route.continue() : route.fulfill({ status: 404, body: '{"detail":"Not Found"}' });
+    });
     for (let i = 0; i < 7; i++) await fresh.locator('.signin .brand-name').click();
     await fresh.locator('h1', { hasText: 'He holds up the sky.' }).waitFor();
     check(chunkMisses === 2, 'a missing titan chunk reloads the page once instead of going blank');
