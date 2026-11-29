@@ -5,14 +5,13 @@ without LangChain. Everything here is CPU-bound and synchronous: routes run it i
 a threadpool so one upload doesn't stall the event loop.
 """
 
-import io
 import logging
 import math
 import re
 import statistics
 from typing import Any
 
-from pypdf import PdfReader
+from app.core.pdf_parser import DocumentTooLarge, extract_pages  # noqa: F401 -- public API
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +26,6 @@ MAX_CHUNK_CHARS = 1000
 MAX_SENTENCES = 400  # beyond this, one embedding per sentence isn't worth it
 # Embedding is the expensive step; cap it so one upload can't pin the CPU for minutes.
 MAX_CHUNKS_PER_DOCUMENT = 2000
-
-
-class DocumentTooLarge(ValueError):
-    pass
 
 
 class SemanticChunker:
@@ -57,7 +52,9 @@ class SemanticChunker:
         try:
             vectors = self.embeddings.embed_documents(sentences)
         except Exception as e:
-            logger.warning(f"Sentence embedding failed ({e}); using plain splitting for this page")
+            logger.warning(
+                "Sentence embedding failed (%s); using plain splitting for this page", type(e).__name__
+            )
             return self._fallback(text)
 
         # embedders return unit vectors, so cosine similarity is the dot product
@@ -96,18 +93,6 @@ class SemanticChunker:
         if current:
             chunks.append(current)
         return chunks
-
-
-def extract_pages(data: bytes) -> list[tuple[int, str]]:
-    """(page number, text) for every page that has text. Raises on an unreadable PDF.
-
-    Layout mode places glyphs by position. The default mode splits words into
-    letters ("t h e  b o o k") on PDFs that position each glyph, such as macOS
-    Quartz exports. Layout mode pads lines to page width, so whitespace is
-    collapsed; nothing downstream needs the line breaks."""
-    reader = PdfReader(io.BytesIO(data))
-    texts = (" ".join(page.extract_text(extraction_mode="layout").split()) for page in reader.pages)
-    return [(n, text) for n, text in enumerate(texts, 1) if text]
 
 
 def build_chunks(pages: list[tuple[int, str]], embedder: Any) -> list[tuple[int, str, list[float]]]:

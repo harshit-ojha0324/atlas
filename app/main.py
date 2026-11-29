@@ -9,6 +9,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import BlockingConnectionPool, Redis
 
 from app.api import routes_ask, routes_documents, routes_health, routes_system
+from app.api.upload_limit import UploadBodyLimit
 from app.config import get_settings
 from app.core.embeddings import Embedder
 from app.core.ratelimit import RateLimiter
@@ -49,6 +50,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="atlas", version="0.1.0", lifespan=lifespan)
     app.middleware("http")(latency_middleware)
+    app.add_middleware(UploadBodyLimit)
 
     @app.get("/metrics", include_in_schema=False)
     async def metrics() -> PlainTextResponse:

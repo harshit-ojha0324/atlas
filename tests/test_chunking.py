@@ -19,3 +19,15 @@ def test_short_text_is_one_chunk_and_blank_is_none():
     chunker = SemanticChunker(embeddings=None)
     assert chunker.split_text("  A short page.  ") == ["A short page."]
     assert chunker.split_text("   ") == []
+
+
+def test_embedding_failure_falls_back_without_logging_document_text(caplog):
+    class BrokenEmbedder:
+        def embed_documents(self, texts):
+            raise RuntimeError("sensitive document text")
+
+    text = "First sentence about the current project and its maintenance schedule. " * 5
+    chunks = SemanticChunker(BrokenEmbedder()).split_text(text)
+    assert " ".join(chunks) == text.strip()
+    assert "RuntimeError" in caplog.text
+    assert "sensitive document text" not in caplog.text
