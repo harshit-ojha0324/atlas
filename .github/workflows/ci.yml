@@ -45,10 +45,13 @@ jobs:
         shell: bash
     env:
       PLAYWRIGHT_VERSION: "1.62.1"
-      NODE_PATH: ${{ runner.temp }}/atlas-ui-toolchain/node_modules
       ATLAS_UI_URL: http://127.0.0.1:4173
-      ATLAS_UI_SCREENSHOTS: ${{ runner.temp }}/atlas-ui/screenshots
     steps:
+      # The runner context isn't available in job-level env, so set these here.
+      - name: Set toolchain paths
+        run: |
+          echo "NODE_PATH=$RUNNER_TEMP/atlas-ui-toolchain/node_modules" >> "$GITHUB_ENV"
+          echo "ATLAS_UI_SCREENSHOTS=$RUNNER_TEMP/atlas-ui/screenshots" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
