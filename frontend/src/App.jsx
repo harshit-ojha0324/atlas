@@ -7,7 +7,7 @@ import Library from './components/Library';
 import SignIn from './components/SignIn';
 import Sphere from './components/Sphere';
 import System from './components/System';
-import api, { getKey, clearKey, setUnauthorizedHandler } from './services/api';
+import api, { getKey, getSession, clearKey, setUnauthorizedHandler } from './services/api';
 import { savedTheme, saveTheme, ThemeContext } from './theme';
 import proCss from './pro.css?inline';
 
@@ -63,13 +63,17 @@ function App() {
   // mustn't tell someone their library has nothing in it.
   const [loaded, setLoaded] = useState(false);
   const [asking, setAsking] = useState({ busy: false, hasThread: false });
+  const documentRead = useRef(0);
 
   const signOut = useCallback(() => {
+    documentRead.current++;
     clearKey();
     setSignedIn(false);
     setDocuments([]);
     setLoading(true);
     setLoaded(false);
+    setApiUp(true);
+    scrollTops.current = {};
     setNavigated(false);
     setAsking({ busy: false, hasThread: false });
   }, []);
@@ -99,15 +103,25 @@ function App() {
     document.title = signedIn ? TITLES[view] : 'Atlas';
   }, [signedIn, view]);
 
+  useEffect(() => {
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', titan ? '#0b0706' : '#0c0e14');
+  }, [titan]);
+
   const loadDocuments = useCallback(async () => {
+    const read = ++documentRead.current;
+    const session = getSession();
+    const key = getKey();
+    const current = () => read === documentRead.current && session === getSession() && key === getKey();
     try {
-      setDocuments(await api('/documents'));
+      const fresh = await api('/documents');
+      if (!current()) return;
+      setDocuments(fresh);
       setApiUp(true);
       setLoaded(true);
     } catch (error) {
-      if (error.status !== 401) setApiUp(false);
+      if (current() && error.status !== 401) setApiUp(false);
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
   }, []);
 
@@ -122,8 +136,14 @@ function App() {
 
   useEffect(() => {
     if (!signedIn || !pending) return;
-    const timer = setInterval(loadDocuments, POLL_MS);
-    return () => clearInterval(timer);
+    let active = true;
+    let timer;
+    const poll = async () => {
+      await loadDocuments();
+      if (active) timer = setTimeout(poll, POLL_MS);
+    };
+    timer = setTimeout(poll, POLL_MS);
+    return () => { active = false; clearTimeout(timer); };
   }, [signedIn, pending, loadDocuments]);
 
   const openLibrary = () => {
@@ -178,7 +198,17 @@ function App() {
               </a>
             ))}
           </nav>
-          <div className="connection" role="status">
+          <div
+            className="connection"
+            role="status"
+            title={
+              loading
+                ? 'Connecting…'
+                : apiUp
+                  ? `${ready} document${ready !== 1 ? 's' : ''} ready${pending ? ` · ${pending} processing` : ''}`
+                  : 'Atlas isn’t reachable'
+            }
+          >
             <i className={`connection-dot${!apiUp ? ' offline' : pending ? ' working' : ''}`} />
             <span>
               {loading

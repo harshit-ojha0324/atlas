@@ -13,6 +13,7 @@ export default function useLive(path, active, fetcher = api) {
   useEffect(() => {
     if (!active) return;
     let current = true;
+    let timer;
     const read = async () => {
       try {
         const fresh = await fetcher(path);
@@ -22,13 +23,16 @@ export default function useLive(path, active, fetcher = api) {
         }
       } catch {
         if (current) setFailed(true);
+      } finally {
+        // A slow response must finish before another poll starts, so an older
+        // read can never overwrite fresher numbers or accumulate requests.
+        if (current) timer = setTimeout(read, EVERY_MS);
       }
     };
     read();
-    const timer = setInterval(read, EVERY_MS);
     return () => {
       current = false;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [path, active, fetcher]);
 
