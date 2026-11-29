@@ -50,6 +50,7 @@ class Document(Base):
 
     __tablename__ = "documents"
     __table_args__ = (
+        Index("ix_documents_pending_id", "id", postgresql_where=text("status = 'pending'")),
         Index(
             "uq_documents_ready_name",
             "tenant_id",

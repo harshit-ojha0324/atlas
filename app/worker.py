@@ -8,6 +8,8 @@ plain round-robin). Fair by document, not by work: one huge PDF still holds a
 worker until it's done, as forge's fairness is by slots, not tokens.
 
 Guarantees:
+- durable acceptance: pending database rows are reconciled into Redis in bounded
+  batches. Lost queue deliveries are recreated, without trimming unread work.
 - at-least-once delivery: an entry stays in the group's pending list until XACK.
   Every 10th loop a worker retries its own pending entries (so a restarted
   worker resumes what it held when it died) and XAUTOCLAIMs those of workers
@@ -19,8 +21,8 @@ Guarantees:
 - three kinds of poison:
   * a bad PDF (unreadable, no text, too many chunks): status=failed with the
     reason, acked. That's the uploader's error, not the queue's.
-  * processing raised with PostgreSQL reachable: dead-lettered, status=failed.
-    With PostgreSQL down nothing is dead-lettered: entries stay pending.
+  * parser/model processing raised unexpectedly: dead-lettered, status=failed.
+    Database failures leave entries pending for retry.
   * the worker died mid-document (OOM, segfault, kill -9), which raises
     nothing. Each attempt is counted in PostgreSQL *before* any work, so a
     document that has died worker_max_attempts times is dead-lettered on its
@@ -41,11 +43,13 @@ import time
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
-from sqlalchemy import delete, func, insert, select, text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, get_settings
 from app.core.chunking import DocumentTooLarge, build_chunks, extract_pages
+from app.core.ingest_queue import acknowledge, publish
 from app.db.session import make_engine, make_sessionmaker
 from app.models import Chunk, Document
 
@@ -60,6 +64,10 @@ INGEST_SECONDS = Histogram(
 STREAM_PENDING = Gauge("stream_pending_entries", "Entries pending (unacked) in the consumer group")
 
 STALE_CONSUMER_MS = 3_600_000  # live workers poll every worker_block_ms, so 1h idle = gone
+
+
+class DocumentBusy(Exception):
+    """Another worker holds the document's database processing lock."""
 
 
 class IngestWorker:
@@ -77,6 +85,7 @@ class IngestWorker:
         self.shutting_down = False
         self.ready_streams: set[str] = set()  # streams whose consumer group this worker has ensured
         self.last_served = ""  # the stream the last new entry came from
+        self.recovery_cursor = 0
 
     # --- stream plumbing (from shrtr) ---
 
@@ -101,7 +110,7 @@ class IngestWorker:
         return streams
 
     async def ack(self, stream: str, entry_id: str) -> None:
-        await self.redis.xack(stream, self.settings.stream_group, entry_id)
+        await acknowledge(self.redis, self.settings, stream, entry_id)
 
     async def dlq(self, stream: str, entry_id: str, fields: dict, reason: str) -> None:
         await self.redis.xadd(
@@ -118,13 +127,38 @@ class IngestWorker:
         await self.ack(stream, entry_id)
         OUTCOMES.labels(outcome="dlq").inc()
 
-    async def db_reachable(self) -> bool:
-        try:
-            async with self.sessions() as session:
-                await session.execute(text("SELECT 1"))
-            return True
-        except Exception:
-            return False
+    async def recover_pending(self) -> int:
+        """Repair one bounded batch, including rows committed before a queue crash.
+
+        A cursor walks every pending row, not just the first batch. No permanent
+        'sent' flag: a Redis restart must also recover previously queued work.
+        """
+        async with self.sessions() as session:
+            rows = (
+                await session.execute(
+                    select(Document.id, Document.tenant_id)
+                    .where(Document.status == "pending", Document.id > self.recovery_cursor)
+                    .order_by(Document.id)
+                    .limit(self.settings.worker_recovery_batch_size)
+                )
+            ).all()
+        for doc_id, tenant_id in rows:
+            await publish(self.redis, self.settings, tenant_id, doc_id)
+            self.recovery_cursor = doc_id
+        if len(rows) < self.settings.worker_recovery_batch_size:
+            self.recovery_cursor = 0
+        return len(rows)
+
+    async def reconcile(self) -> None:
+        while not self.shutting_down:
+            try:
+                count = await self.recover_pending()
+                if count == self.settings.worker_recovery_batch_size:
+                    await asyncio.sleep(0)  # finish this scan without delaying ingestion/heartbeats
+                    continue
+            except Exception as exc:
+                log.warning("queue recovery will retry (%s)", type(exc).__name__)
+            await asyncio.sleep(self.settings.worker_recovery_interval_s)
 
     # --- one entry ---
 
@@ -139,14 +173,10 @@ class IngestWorker:
             return
         try:
             dead_letter_reason = await self.ingest(doc_id)
-        except RedisError:
-            raise
-        except Exception:
-            if not await self.db_reachable():
-                raise  # outage: leave it pending, retry later
-            log.exception("ingesting document %s failed with PostgreSQL reachable", doc_id)
-            await self.mark_failed(doc_id, "internal error while processing; try uploading again")
-            dead_letter_reason = "processing_error"
+        except DocumentBusy:
+            # Redis loss/reclaim can redeliver while another worker is alive.
+            # Leave the delivery pending until that attempt has finished.
+            return
         if dead_letter_reason:
             await self.dlq(stream, entry_id, fields, dead_letter_reason)
         else:
@@ -154,6 +184,27 @@ class IngestWorker:
 
     async def ingest(self, doc_id: int) -> str | None:
         """Process one document. Returns a dead-letter reason, or None to ack."""
+        async with self.sessions.begin() as session:
+            # A PostgreSQL lock survives Redis resets and releases on worker
+            # death. Final status/chunks use this same transaction, so a lost
+            # database connection cannot commit after it loses the lock.
+            locked = await session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(CAST(:doc_id AS bigint))"), {"doc_id": doc_id}
+            )
+            if not locked:
+                raise DocumentBusy
+            try:
+                return await self._ingest(doc_id, session)
+            except SQLAlchemyError:
+                raise  # database failures leave the entry pending for retry
+            except Exception as exc:
+                log.error("ingesting document %s failed (%s)", doc_id, type(exc).__name__)
+                await self.mark_failed(
+                    doc_id, "internal error while processing; try uploading again", session=session
+                )
+                return "processing_error"
+
+    async def _ingest(self, doc_id: int, session: AsyncSession) -> str | None:
         claimed = await self.claim(doc_id)
         if claimed is None:
             OUTCOMES.labels(outcome="skipped").inc()  # already done, superseded or deleted
@@ -161,26 +212,29 @@ class IngestWorker:
         tenant_id, name, content, attempts = claimed
         if attempts > self.settings.worker_max_attempts:
             await self.mark_failed(
-                doc_id, f"gave up: {attempts - 1} processing attempts died before finishing"
+                doc_id, f"gave up: {attempts - 1} processing attempts died before finishing", session=session
             )
             return "max_attempts"
 
         start = time.perf_counter()
         try:
             pages = await asyncio.to_thread(extract_pages, content)
+        except DocumentTooLarge as exc:
+            await self.mark_failed(doc_id, str(exc), session=session)
+            return None
         except Exception:
-            await self.mark_failed(doc_id, "could not read the PDF")
+            await self.mark_failed(doc_id, "could not read the PDF", session=session)
             return None
         try:
             chunks = await asyncio.to_thread(build_chunks, pages, self.embedder)
         except DocumentTooLarge as e:
-            await self.mark_failed(doc_id, str(e))
+            await self.mark_failed(doc_id, str(e), session=session)
             return None
         if not chunks:
-            await self.mark_failed(doc_id, "the PDF has no extractable text")
+            await self.mark_failed(doc_id, "the PDF has no extractable text", session=session)
             return None
 
-        outcome = await self.commit(doc_id, tenant_id, name, len(pages), chunks)
+        outcome = await self.commit(doc_id, tenant_id, name, len(pages), chunks, session=session)
         OUTCOMES.labels(outcome=outcome).inc()
         INGEST_SECONDS.observe(time.perf_counter() - start)
         log.info("document %s: %s (%d chunks)", doc_id, outcome, len(chunks))
@@ -199,53 +253,68 @@ class IngestWorker:
                 )
             ).one_or_none()
 
-    async def commit(self, doc_id: int, tenant_id: int, name: str, pages: int, chunks: list) -> str:
-        async with self.sessions.begin() as session:
-            # Row lock: a second worker holding the same entry (reclaimed while
-            # this one was slow) waits here, then sees 'ready' and backs off.
-            status = await session.scalar(
-                select(Document.status).where(Document.id == doc_id).with_for_update()
-            )
-            if status != "pending":
-                return "skipped"
-            same_name = (Document.tenant_id == tenant_id) & (Document.name == name)
-            # a newer upload of this name is coming: this version is stale
-            newer = await session.scalar(
-                select(func.count()).where(same_name, Document.id > doc_id, Document.status != "failed")
-            )
-            if newer:
-                await session.execute(delete(Document).where(Document.id == doc_id))
-                return "superseded"
-            # older versions go only now, so the previous one stayed searchable until this commit
-            await session.execute(delete(Document).where(same_name, Document.id < doc_id))
+    async def commit(
+        self,
+        doc_id: int,
+        tenant_id: int,
+        name: str,
+        pages: int,
+        chunks: list,
+        session: AsyncSession | None = None,
+    ) -> str:
+        if session is None:
+            async with self.sessions.begin() as transaction:
+                return await self.commit(doc_id, tenant_id, name, pages, chunks, session=transaction)
+        same_name = (Document.tenant_id == tenant_id) & (Document.name == name)
+        # Lock versions in one order: parallel replacements must not each
+        # lock their own row and then deadlock while deleting older rows.
+        # Redelivered entries also wait here and back off once ready.
+        versions = (
             await session.execute(
-                insert(Chunk),
-                [
-                    {
-                        "document_id": doc_id,
-                        "tenant_id": tenant_id,
-                        "idx": i,
-                        "page": p,
-                        "text": t,
-                        "embedding": v,
-                    }
-                    for i, (p, t, v) in enumerate(chunks)
-                ],
+                select(Document.id, Document.status).where(same_name).order_by(Document.id).with_for_update()
             )
-            await session.execute(
-                update(Document)
-                .where(Document.id == doc_id)
-                .values(status="ready", pages=pages, chunk_count=len(chunks), content=None, error=None)
-            )
+        ).all()
+        if dict(versions).get(doc_id) != "pending":
+            return "skipped"
+        # Only a successfully indexed replacement makes this version stale.
+        # A newer pending upload may still fail; keep this usable version
+        # searchable until that replacement commits its own chunks.
+        newer = any(version_id > doc_id and status == "ready" for version_id, status in versions)
+        if newer:
+            await session.execute(delete(Document).where(Document.id == doc_id))
+            return "superseded"
+        # older versions go only now, so the previous one stayed searchable until this commit
+        await session.execute(delete(Document).where(same_name, Document.id < doc_id))
+        await session.execute(
+            insert(Chunk),
+            [
+                {
+                    "document_id": doc_id,
+                    "tenant_id": tenant_id,
+                    "idx": i,
+                    "page": p,
+                    "text": t,
+                    "embedding": v,
+                }
+                for i, (p, t, v) in enumerate(chunks)
+            ],
+        )
+        await session.execute(
+            update(Document)
+            .where(Document.id == doc_id)
+            .values(status="ready", pages=pages, chunk_count=len(chunks), content=None, error=None)
+        )
         return "ready"
 
-    async def mark_failed(self, doc_id: int, error: str) -> None:
-        async with self.sessions.begin() as session:
-            await session.execute(
-                update(Document)
-                .where(Document.id == doc_id, Document.status == "pending")
-                .values(status="failed", error=error, content=None)
-            )
+    async def mark_failed(self, doc_id: int, error: str, session: AsyncSession | None = None) -> None:
+        if session is None:
+            async with self.sessions.begin() as transaction:
+                return await self.mark_failed(doc_id, error, session=transaction)
+        await session.execute(
+            update(Document)
+            .where(Document.id == doc_id, Document.status == "pending")
+            .values(status="failed", error=error, content=None)
+        )
         OUTCOMES.labels(outcome="failed").inc()
 
     # --- the loop ---
@@ -302,13 +371,21 @@ class IngestWorker:
 
     async def step(self, sweep: bool, block_ms: int | None) -> int:
         """One loop iteration; returns how many entries it handled."""
-        streams = await self.streams()
-        entries = await self.retry_pending(streams) if sweep else []
-        # ">" returns only never-delivered entries, so none repeat the sweep's
-        entries += await self.take_next(streams, None if entries else block_ms)
-        for stream, entry_id, fields in entries:
-            await self.handle(stream, entry_id, fields)
-        return len(entries)
+        try:
+            streams = await self.streams()
+            entries = await self.retry_pending(streams) if sweep else []
+            # ">" returns only never-delivered entries, so none repeat the sweep's
+            entries += await self.take_next(streams, None if entries else block_ms)
+            for stream, entry_id, fields in entries:
+                await self.handle(stream, entry_id, fields)
+            return len(entries)
+        except ResponseError as exc:
+            if "NOGROUP" not in str(exc):
+                raise
+            # Redis was reset after this worker cached its groups. Recreate
+            # from ID 0 next time so recovered entries are delivered again.
+            self.ready_streams.clear()
+            return 0
 
     async def beat(self) -> None:
         """Say this worker is alive, and forget workers that stopped saying so."""
@@ -331,6 +408,7 @@ class IngestWorker:
             "worker %s consuming %s:* / %s", self.name, self.settings.stream_key, self.settings.stream_group
         )
         heartbeat = asyncio.create_task(self.heartbeat())
+        recovery = asyncio.create_task(self.reconcile())
         loop_n = 0
         while not self.shutting_down:
             try:
@@ -338,12 +416,14 @@ class IngestWorker:
             except RedisError as exc:
                 log.warning("redis error, backing off: %s", exc)
                 await asyncio.sleep(2)
-            except Exception:
+            except Exception as exc:
                 # not acked -> stays pending -> retried by the next sweep
-                log.exception("entry failed; left pending for retry")
+                log.error("entry failed; left pending for retry (%s)", type(exc).__name__)
                 await asyncio.sleep(2)
             loop_n += 1
         heartbeat.cancel()
+        recovery.cancel()
+        await asyncio.gather(heartbeat, recovery, return_exceptions=True)
         try:
             await self.redis.zrem(self.settings.workers_key, self.name)  # gone now, not after the TTL
         except (RedisError, OSError) as exc:

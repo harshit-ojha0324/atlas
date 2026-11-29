@@ -5,20 +5,23 @@ embeds it. Clients poll GET /documents/{id} until status is ready or failed.
 """
 
 import hashlib
+import logging
 from pathlib import PurePath
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from redis.exceptions import RedisError
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import get_session, limit_queries, limit_uploads, require_tenant
+from app.core.ingest_queue import publish
 from app.core.retrieval import Hit, retrieve
 from app.models import Document
 
 router = APIRouter(tags=["documents"])
+log = logging.getLogger("atlas.documents")
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
@@ -35,6 +38,14 @@ class DocumentOut(BaseModel):
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     k: int = Field(default=4, ge=1, le=20)
+
+    @field_validator("query")
+    @classmethod
+    def require_query_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("query must contain text")
+        return value
 
 
 def _out(doc: Document) -> DocumentOut:
@@ -89,23 +100,12 @@ async def upload_document(
     session.add(doc)
     await session.commit()
     try:
-        settings = request.app.state.settings
-        # The tenant's own stream: the worker (app/worker.py) round-robins
-        # across tenants, so one tenant's backlog doesn't delay the others.
-        async with request.app.state.redis.pipeline(transaction=True) as pipe:
-            pipe.sadd(settings.tenants_key, tenant_id)
-            pipe.xadd(
-                settings.tenant_stream(tenant_id),
-                {"doc_id": str(doc.id)},
-                maxlen=settings.stream_maxlen,
-                approximate=True,
-            )
-            await pipe.execute()
-    except RedisError:
-        # a row nobody will ever process is worse than a failed upload
-        await session.delete(doc)
-        await session.commit()
-        raise HTTPException(status_code=503, detail="ingestion queue unavailable; try again shortly")
+        await publish(request.app.state.redis, request.app.state.settings, tenant_id, doc.id)
+    except (RedisError, OSError):
+        # The committed pending row is the durable work record. Workers repair
+        # delivery after a crash here, a lost Redis reply, or a Redis outage.
+        # Do not delete accepted content when queue delivery is uncertain.
+        log.warning("document %s accepted; queue delivery will be retried", doc.id)
     return _out(doc)
 
 

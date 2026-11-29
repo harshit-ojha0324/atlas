@@ -1,6 +1,9 @@
 """The ingestion worker's delivery guarantees and poison handling."""
 
+import asyncio
+
 import fakeredis
+from helpers import FakeEmbedder
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import undefer
 
@@ -72,16 +75,18 @@ async def test_unreadable_pdf_fails_without_dead_lettering(env):
     assert await dlq(env) == [] and await env.pending() == 0
 
 
-async def test_unexpected_error_with_database_up_is_dead_lettered(env):
+async def test_unexpected_error_with_database_up_is_dead_lettered(env, caplog):
     class BrokenEmbedder:
         def embed_documents(self, texts):
-            raise RuntimeError("model blew up")
+            raise RuntimeError("model blew up: sensitive document text")
 
     doc_id = (await env.upload("a", "p.pdf", [PAGE])).json()["id"]
     await env.drain(env.worker(embedder=BrokenEmbedder()))
     d = await doc(env, doc_id)
     assert d.status == "failed" and "internal error" in d.error
     assert [e[1]["reason"] for e in await dlq(env)] == ["processing_error"]
+    assert "RuntimeError" in caplog.text
+    assert "sensitive document text" not in caplog.text
 
 
 async def test_older_version_finishing_last_is_discarded(env):
@@ -101,12 +106,48 @@ async def test_older_version_finishing_last_is_discarded(env):
         assert (await session.execute(select(Chunk.text))).scalars().all() == ["Version two."]
 
 
-async def test_upload_with_redis_down_leaves_no_orphan(env, monkeypatch):
+async def test_pending_replacement_does_not_discard_a_usable_version(env):
+    old_id = (await env.upload("a", "r.pdf", ["Version one."])).json()["id"]
+    new_id = (await env.upload("a", "r.pdf", data=b"%PDF-1.4 this is not really a pdf")).json()["id"]
+    worker = env.worker()
+
+    # The first version finishes while its replacement is still waiting.
+    await worker.ingest(old_id)
+    assert (await doc(env, old_id)).status == "ready"
+    assert (await doc(env, new_id)).status == "pending"
+    assert await chunk_count(env, old_id) == 1
+
+    # A bad replacement must not remove the last usable document.
+    await env.drain(worker)
+    assert (await doc(env, new_id)).status == "failed"
+    assert (await doc(env, old_id)).status == "ready"
+    async with env.sessions() as session:
+        assert (await session.execute(select(Chunk.text))).scalars().all() == ["Version one."]
+
+
+async def test_concurrent_replacements_leave_only_the_newest_ready_version(env):
+    ids = [(await env.upload("a", "r.pdf", [f"Version {i}."])).json()["id"] for i in range(3)]
+    worker = env.worker()
+    chunks = [(1, PAGE, FakeEmbedder().embed_query(PAGE))]
+    await asyncio.gather(
+        *(worker.commit(doc_id, env.ids["a"], "r.pdf", 1, chunks) for doc_id in reversed(ids))
+    )
+    async with env.sessions() as session:
+        versions = (await session.execute(select(Document.id, Document.status))).all()
+    assert versions == [(ids[-1], "ready")]
+    assert await chunk_count(env, ids[-1]) == 1
+
+
+async def test_queue_failure_after_rate_limit_accepts_durable_work_for_recovery(env):
     env.client._transport.app.state.redis = fakeredis.FakeAsyncRedis(connected=False)
     r = await env.upload("a", "p.pdf", [PAGE])
-    assert r.status_code == 503
-    async with env.sessions() as session:
-        assert await session.scalar(select(func.count()).select_from(Document)) == 0
+    assert r.status_code == 202
+    doc_id = r.json()["id"]
+    assert (await doc(env, doc_id)).status == "pending"
+    worker = env.worker()
+    await worker.recover_pending()
+    await env.drain(worker)
+    assert (await doc(env, doc_id)).status == "ready"
 
 
 async def test_one_tenants_backlog_doesnt_delay_another_tenants_document(env):

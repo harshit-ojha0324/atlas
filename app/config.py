@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,7 +45,9 @@ class Settings(BaseSettings):
     # ingest:<tenant_id>, and a set of the tenants that have one
     stream_key: str = "ingest"
     stream_group: str = "ingesters"
-    stream_maxlen: int = 100_000
+    # Work streams retain every unacknowledged entry; completed entries are deleted.
+    worker_recovery_batch_size: int = Field(default=100, ge=1, le=1000)
+    worker_recovery_interval_s: float = Field(default=5.0, gt=0)
     dlq_key: str = "ingest:dlq"
     dlq_maxlen: int = 10_000
     worker_block_ms: int = 5000
