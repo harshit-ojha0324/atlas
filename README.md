@@ -151,12 +151,15 @@ Chunks and their embeddings live in Postgres rather than a separate vector datab
 
 ### Ingestion
 
-An upload stores the PDF as a `pending` row and appends its id to the tenant's Redis stream (`ingest:<tenant_id>`). Workers form a consumer group across all tenant streams:
+An upload commits the PDF as a `pending` row, then attempts to append its id to the tenant's Redis stream (`ingest:<tenant_id>`). That database row is the durable work record: if the API dies before enqueueing or Redis loses the entry, workers recreate delivery in bounded background scans. Once the row is committed, a queue failure still returns `202`; the accepted PDF stays available for recovery. Workers form a consumer group across all tenant streams:
 
 - **Fairness.** A worker takes the next document from the next tenant with queued work, round-robin. A tenant's backlog delays other tenants by at most one document per worker. Fairness is per document, not per page.
 - **Exactly once.** Chunks and the `ready` status commit in one transaction, under a row lock that only proceeds if the document is still `pending`. The stream entry is acknowledged after the commit, so a redelivery after a crash is a no-op.
-- **Recovery.** A restarted worker resumes the entries it held. Entries held by a worker that doesn't return are claimed by another after two minutes.
-- **Failures.** Unreadable or empty PDFs, and documents over 2,000 chunks, are marked `failed` with a reason. Unexpected errors are marked `failed` and sent to a dead-letter stream (`ingest:dlq`). A document that repeatedly crashes the worker (for example, out of memory) is dead-lettered after three attempts. Attempts are counted in Postgres before work begins, so a database outage doesn't count against a document.
+- **Recovery.** A restarted worker resumes the entries it held. Entries held by a worker that doesn't return are claimed by another after two minutes. Reconciliation walks pending documents in batches of 100, pausing five seconds between complete scans. Publishing deduplicates by document and checks that the corresponding stream entry still exists. A database processing lock prevents Redis resets or redelivery from starting a competing attempt while a worker is still active.
+- **Retention.** Work streams are never trimmed to a maximum length. Acknowledgment and entry deletion happen together, after the database commits the result. Unread and in-progress jobs remain available; a long backlog consumes storage until workers finish it.
+- **Failures.** Unreadable or empty PDFs, and documents over 2,000 chunks, are marked `failed` with a reason. Unexpected parser/model errors are marked `failed` and sent to a dead-letter stream (`ingest:dlq`). Database errors leave delivery pending for retry. A document that repeatedly crashes the worker is dead-lettered after three attempts. Attempts are counted in Postgres before work begins.
+
+PDF extraction runs in a disposable subprocess with a 30-second wall-clock timeout, at most 2,000 pages and 2,000,000 extracted characters, and bounded output. Linux containers also impose 512 MiB of address space and 20 seconds of CPU time; the parser is killed if its worker dies. Limit failures are visible on the document, and the worker continues with the next upload. The API caps the whole upload body before multipart parsing (10 MiB plus 64 KiB for multipart framing), including chunked requests. These limits reduce resource-exhaustion exposure; they are not an operating-system sandbox for arbitrary code execution.
 
 Documents are split into semantic chunks: sentences are embedded, and a new chunk starts at large shifts in meaning (250–1,000 characters).
 
@@ -183,7 +186,7 @@ Each tenant has two token buckets, enforced atomically in Redis:
 - Uploads: 10, refilling at 12 per minute
 - Queries (`/search`, `/ask`): 30, refilling at 1 per second
 
-If Redis is unavailable, uploads return `503` (they can't be queued anyway) and queries are allowed.
+If Redis is unavailable during rate limiting, uploads return `503` and queries are allowed. If queue delivery fails after the PDF has committed, the API returns `202` and background reconciliation retries delivery.
 
 ## Configuration
 
@@ -200,12 +203,14 @@ Settings are read from the environment (see `app/config.py`). The most relevant:
 | `RATE_QUERY_CAPACITY`, `RATE_QUERY_REFILL_PER_S` | `30`, `1.0` | Query bucket |
 | `WORKER_MAX_ATTEMPTS` | `3` | Crashed attempts before a document is dead-lettered |
 | `WORKER_RECLAIM_MIN_IDLE_MS` | `120000` | Idle time before another worker claims an entry |
+| `WORKER_RECOVERY_BATCH_SIZE` | `100` | Pending documents examined per reconciliation batch (1–1,000) |
+| `WORKER_RECOVERY_INTERVAL_S` | `5` | Pause between complete reconciliation scans |
 
 ## Testing and verification
 
 ```bash
 pip install -e '.[dev]'    # with the stack running for the database tests
-make test                  # 92 tests
+make test                  # unit and database integration tests
 make eval                  # retrieval and grounding evaluation
 make drill                 # crash recovery
 make drill-fairness        # cross-tenant fairness
@@ -215,7 +220,7 @@ make verify                # tests, eval and drills; records the results shown o
 
 | Check | What it verifies | Latest result |
 |---|---|---|
-| Tests | Tenant isolation, worker delivery guarantees, fairness, `/ask` and its security layer, rate limits, MCP tools | 64 passing |
+| Tests | Tenant isolation, worker delivery guarantees, queue recovery, PDF resource limits, fairness, `/ask` and its security layer, rate limits, MCP tools | 164 passing on Linux |
 | `make eval` | 12 questions over a 10-page handbook, end to end: retrieval of the right page, answers grounded in it, and declining out-of-scope questions. Gate: 85%. | 100% relevance (hit@4), 100% grounded, hit@1 8/9 |
 | `make eval` with `--judge-answers`, on Gemini | As above, and each answer must state the gold fact and cite the source on the right page as `[n]`. Needs a real model (see Quick start); not run in CI. | 9/9 answers correct, each citing the right page; 3/3 out-of-scope declined without a model call |
 | `make drill` | Kills the worker mid-document with `SIGKILL`, restarts it, and compares the result with an undisturbed run | Indexed once: same 562 chunks, no duplicates |
@@ -249,10 +254,9 @@ The load test on a GitHub-hosted runner ([CI run 40813987003](https://github.com
 - Fair scheduling is per document; a very large PDF occupies a worker until it finishes.
 - PII and injection detection are pattern-based. Ten-digit numbers such as order IDs are redacted as phone numbers.
 - `/ask` does not stream responses.
-- The web interface's smoke test (`frontend/tests/ui-smoke.cjs`, 163 checks against API fixtures) runs locally with Playwright and is not part of CI.
+- The web interface's browser tests run in CI against the production build with isolated API fixtures. They cover interface behavior and API contracts; the stack job separately verifies ingestion and retrieval. See [frontend test instructions](frontend/tests/README.md).
 - There is no command to delete a tenant.
 - Every tenant gets the same forge quota and weight, set on atlas's entry in forge's tenants file.
-- A missing API key returns `422` rather than `401`.
 
 ## Repository layout
 

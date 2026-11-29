@@ -36,6 +36,72 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: pytest -q
 
+  # Exercise the shipped build with isolated API fixtures; no live tenant or model.
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLAYWRIGHT_VERSION: "1.62.1"
+      NODE_PATH: ${{ runner.temp }}/atlas-ui-toolchain/node_modules
+      ATLAS_UI_URL: http://127.0.0.1:4173
+      ATLAS_UI_SCREENSHOTS: ${{ runner.temp }}/atlas-ui/screenshots
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install and build frontend
+        run: |
+          npm ci --prefix frontend
+          npm run build --prefix frontend
+      - name: Check API session boundaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/atlas-ui"
+          node --test frontend/tests/api.test.mjs 2>&1 | tee "$RUNNER_TEMP/atlas-ui/api-tests.log"
+      - name: Install isolated browser toolchain
+        run: |
+          npm install --prefix "$RUNNER_TEMP/atlas-ui-toolchain" --no-save --package-lock=false "playwright@$PLAYWRIGHT_VERSION"
+          node "$NODE_PATH/playwright/cli.js" install --with-deps chromium
+      - name: Check browser journeys and reliability
+        working-directory: frontend
+        run: |
+          mkdir -p "$ATLAS_UI_SCREENSHOTS"
+          node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort > "$RUNNER_TEMP/atlas-ui/preview.log" 2>&1 &
+          preview_pid=$!
+          trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
+          preview_ready=0
+          for attempt in {1..60}; do
+            if ! kill -0 "$preview_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/atlas-ui/preview.log"
+              exit 1
+            fi
+            if curl --fail --silent --max-time 2 "$ATLAS_UI_URL" > /dev/null; then
+              preview_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$preview_ready" -ne 1 ]; then
+            cat "$RUNNER_TEMP/atlas-ui/preview.log"
+            echo "Frontend preview did not become ready."
+            exit 1
+          fi
+          node tests/ui-smoke.cjs 2>&1 | tee "$RUNNER_TEMP/atlas-ui/smoke.log"
+          node tests/reliability.cjs 2>&1 | tee "$RUNNER_TEMP/atlas-ui/reliability.log"
+      - name: Keep frontend diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-diagnostics
+          path: ${{ runner.temp }}/atlas-ui/
+          if-no-files-found: ignore
+          retention-days: 7
+
   # The whole stack in Docker, gated on the eval, both drills and the benchmark.
   stack:
     needs: test
