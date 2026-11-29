@@ -701,14 +701,20 @@ async function noOverflow(page, label) {
       await page.locator('.titan-heat').evaluate((el) => getComputedStyle(el).animationName.includes('breathe')),
       'with normal motion the heat in the scene breathes',
     );
-    const painted = () =>
-      page.locator('.embers').evaluate((canvas) => {
-        const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
-        for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
-        return false;
-      });
+    // Embers spawn a few per second and fade in from transparent, so wait for
+    // the first one to show; a slow CI runner hasn't drawn one when the canvas sizes.
+    const painted = () => {
+      const canvas = document.querySelector('.embers');
+      if (!canvas?.width) return false;
+      const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+      for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
+      return false;
+    };
     check(
-      await page.waitForFunction(() => document.querySelector('.embers').width > 0).then(painted),
+      await page.waitForFunction(painted, null, { timeout: 5000 }).then(
+        () => true,
+        () => false,
+      ),
       'embers are rising over the scene',
     );
     const stage = page.locator('.stage');
