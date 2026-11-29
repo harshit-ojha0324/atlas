@@ -45,7 +45,16 @@ async def test_listing_getting_and_deleting_are_tenant_scoped(env):
 
 async def test_unknown_or_missing_key_is_rejected(env):
     assert (await env.client.get("/documents", headers={"X-API-Key": "nope"})).status_code == 401
-    assert (await env.client.post("/search", json={"query": "x"})).status_code == 422
+    assert (await env.client.post("/search", json={"query": "x"})).status_code == 401
+
+
+async def test_search_rejects_blank_query_before_embedding(env, monkeypatch):
+    def should_not_embed(text):
+        raise AssertionError("a blank query must not reach the embedder")
+
+    monkeypatch.setattr(env.client._transport.app.state.embedder, "embed_query", should_not_embed)
+    response = await env.client.post("/search", headers=env.as_tenant("a"), json={"query": " \n\t "})
+    assert response.status_code == 422
 
 
 async def test_reupload_is_idempotent_and_replaces_on_change(env):

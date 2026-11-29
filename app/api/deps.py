@@ -1,7 +1,7 @@
 """API key -> tenant -> rate limit. Every tenant-scoped route depends on require_tenant.
 
 Rate-limit failure policy when Redis is down (shrtr's, by bucket):
-- uploads fail CLOSED (503): an upload needs Redis to be queued anyway
+- uploads fail CLOSED (503): expensive work requires an enforced upload rate limit
 - queries (/search, /ask) fail OPEN: answering without a limit beats not answering
 """
 
@@ -27,8 +27,12 @@ async def get_session(request: Request) -> AsyncSession:
 
 async def require_tenant(
     request: Request,
-    x_api_key: str = Header(..., description="Raw API key; only its SHA-256 is stored server-side"),
+    x_api_key: str | None = Header(
+        default=None, description="Raw API key; only its SHA-256 is stored server-side"
+    ),
 ) -> int:
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="API key required")
     async with request.app.state.sessionmaker() as session:
         tenant_id = (
             await session.execute(select(ApiKey.tenant_id).where(ApiKey.key_hash == hash_key(x_api_key)))

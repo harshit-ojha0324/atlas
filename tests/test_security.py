@@ -79,3 +79,19 @@ def test_masks_credentials_in_output():
     out, masked = filter_output("Here is your api_key: sk-abcdef123456789")
     assert "sk-abcdef123456789" not in out and masked == ["API_KEY"]
     assert filter_output("This is a normal response") == ("This is a normal response", [])
+
+
+@pytest.mark.parametrize("kind", ["", "RSA ", "DSA ", "EC ", "OPENSSH ", "ENCRYPTED "])
+def test_masks_entire_private_key_and_preserves_surrounding_text(kind):
+    key = f"-----BEGIN {kind}PRIVATE KEY-----\nTEST_KEY_MATERIAL\n-----END {kind}PRIVATE KEY-----"
+    assert filter_output(f"Before\n{key}\nAfter") == (
+        "Before\n[PRIVATE_KEY_REDACTED]\nAfter",
+        ["PRIVATE_KEY"],
+    )
+
+
+def test_masks_truncated_private_key_material():
+    assert filter_output("-----BEGIN PRIVATE KEY-----\nTEST_KEY_MATERIAL") == (
+        "[PRIVATE_KEY_REDACTED]",
+        ["PRIVATE_KEY"],
+    )

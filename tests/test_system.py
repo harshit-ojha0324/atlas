@@ -1,13 +1,17 @@
 """GET /gateway and GET /system: real numbers, per tenant, and null when unknown."""
 
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import respx
 from conftest import FORGE
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, ResponseError
 
+from app.api.routes_system import _ingest
+from app.config import Settings
 from app.observability.tenant_stats import percentile
 
 USAGE = {"tenant": "atlas/1", "used_tokens": 1200, "daily_token_quota": 200000, "remaining_tokens": 198800}
@@ -40,7 +44,7 @@ async def ask(env, tenant="a", question="What is in the document?"):
 
 @pytest.mark.parametrize("path", ["/gateway", "/system"])
 async def test_needs_a_valid_key(env, path):
-    assert (await env.client.get(path)).status_code == 422
+    assert (await env.client.get(path)).status_code == 401
     assert (await env.client.get(path, headers={"X-API-Key": "nope"})).status_code == 401
 
 
@@ -176,3 +180,25 @@ def test_percentile_is_nearest_rank():
     assert percentile([100], 0.95) == 100
     assert percentile([300, 100, 200, 400], 0.5) == 200
     assert percentile(list(range(1, 101)), 0.95) == 95
+
+
+async def test_queue_read_failure_after_group_lookup_is_unknown():
+    redis = SimpleNamespace(xinfo_groups=AsyncMock(return_value=[]), xlen=AsyncMock(side_effect=RedisError))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=redis, settings=Settings())))
+    assert await _ingest(request, 1) is None
+
+
+@pytest.mark.parametrize("error", [ResponseError("WRONGTYPE Operation against a key"), RedisError("down")])
+async def test_queue_errors_are_unknown_not_empty(error):
+    redis = SimpleNamespace(xinfo_groups=AsyncMock(side_effect=error))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=redis, settings=Settings())))
+    assert await _ingest(request, 1) is None
+
+
+async def test_queue_with_unknown_lag_is_not_reported_as_empty():
+    settings = Settings()
+    redis = SimpleNamespace(
+        xinfo_groups=AsyncMock(return_value=[{"name": settings.stream_group, "pending": 0, "lag": None}])
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis=redis, settings=settings)))
+    assert await _ingest(request, 1) is None

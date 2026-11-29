@@ -15,7 +15,7 @@ import time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -61,6 +61,13 @@ class AskRequest(BaseModel):
     history: list[Message] = Field(default_factory=list, max_length=20)
     k: int = Field(default=4, ge=1, le=20)
 
+    @field_validator("question")
+    @classmethod
+    def question_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("question must not be blank")
+        return value.strip()
+
 
 class Source(BaseModel):
     document_id: int
@@ -102,13 +109,14 @@ async def ask(
     if is_injection(question):
         await _event(state.redis, "injection_blocked", tenant_id)
         raise HTTPException(status_code=400, detail="question blocked: it looks like a prompt injection")
-    # Clients send history back as typed, so it gets the same redaction. A user
+    # Clients send history back as typed, so it gets the same redaction. A history
     # turn that fails the injection check is dropped, not refused: one blocked
-    # question shouldn't block the rest of the conversation.
+    # question shouldn't block the rest of the conversation. Both roles are
+    # supplied by the client, so an assistant label does not make text trusted.
     history = []
     for m in body.history:
         content = redact_pii(m.content)[0]
-        if m.role == "user" and is_injection(content):
+        if is_injection(content):
             await _event(state.redis, "history_turn_dropped", tenant_id)
             continue
         history.append({"role": m.role, "content": content})
@@ -123,6 +131,9 @@ async def ask(
                 CONDENSE_PROMPT.format(chat_history=format_history(history), question=question)
             )
             question = redact_pii(rewritten.text.strip())[0] or question
+            if is_injection(question):
+                await _event(state.redis, "injection_blocked", tenant_id)
+                raise ForgeFailure(502, "the answer service returned an unsafe question; try rephrasing")
 
         query_vec = await run_in_threadpool(state.embedder.embed_query, question)
         hits = await retrieve(session, tenant_id, query_vec, body.k + OVERFETCH)
@@ -136,13 +147,14 @@ async def ask(
                 if (h.document_id, h.page, h.text) not in seen
             ]
             hits += spread_hits
-        safe_hits = [h for h in hits if not is_injection(h.text)]
+        # File names are also client-supplied and included in the model context.
+        safe_hits = [h for h in hits if not is_injection(h.text) and not is_injection(h.document)]
         if len(safe_hits) < len(hits):
             dropped = sorted({f"{h.document} p{h.page}" for h in hits if h not in safe_hits})
             warnings.append(
                 f"Left out passages that contain instructions aimed at the model: {', '.join(dropped)}"
             )
-            await _event(state.redis, "chunk_dropped", tenant_id, ",".join(dropped))
+            await _event(state.redis, "chunk_dropped", tenant_id)
         searched = [h for h in safe_hits if h not in spread_hits][: body.k]
         safe_hits = searched + [h for h in safe_hits if h in spread_hits]
         # Nothing relevant to ground an answer in: say so without spending

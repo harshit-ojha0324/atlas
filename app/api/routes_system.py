@@ -198,16 +198,21 @@ async def _ingest(request: Request, tenant_id: int) -> Ingest | None:
     state = request.app.state
     try:
         groups = await state.redis.xinfo_groups(state.settings.tenant_stream(tenant_id))
-    except ResponseError:  # no stream until this tenant's first upload
-        return Ingest(waiting=0, in_progress=0)
+        group = next((g for g in groups if g["name"] == state.settings.stream_group), None)
+        if group is None:  # the stream exists, but no worker has seen it yet
+            length = await state.redis.xlen(state.settings.tenant_stream(tenant_id))
+            return Ingest(waiting=length, in_progress=0)
+        if group.get("lag") is None:  # Redis cannot always determine the consumer group's lag
+            return None
+        return Ingest(waiting=group["lag"], in_progress=group["pending"])
+    except ResponseError as exc:
+        if str(exc).lower() == "no such key":  # no stream until this tenant's first upload
+            return Ingest(waiting=0, in_progress=0)
+        log.warning("couldn't read the ingest stream: %r", exc)
+        return None
     except (RedisError, OSError) as exc:
         log.warning("couldn't read the ingest stream: %r", exc)
         return None
-    group = next((g for g in groups if g["name"] == state.settings.stream_group), None)
-    if group is None:  # the stream exists, but no worker has seen it yet
-        length = await state.redis.xlen(state.settings.tenant_stream(tenant_id))
-        return Ingest(waiting=length, in_progress=0)
-    return Ingest(waiting=group.get("lag") or 0, in_progress=group["pending"])
 
 
 async def _documents(request: Request, tenant_id: int) -> Documents | None:

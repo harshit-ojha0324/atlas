@@ -49,3 +49,12 @@ async def test_redis_down_fails_readiness(client):
     r = await c.get("/readyz")
     assert r.status_code == 503
     assert r.json()["redis"] == "down"
+
+
+@pytest.mark.parametrize("headers", [{}, {"X-API-Key": ""}])
+@pytest.mark.parametrize("path", ["/documents", "/gateway", "/system"])
+async def test_missing_or_empty_api_key_is_unauthorized_without_a_database(client, headers, path):
+    _, c, _ = client
+    r = await c.get(path, headers=headers)
+    assert r.status_code == 401
+    assert r.json() == {"detail": "API key required"}

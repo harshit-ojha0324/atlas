@@ -86,8 +86,14 @@ async def complete(
         raise ForgeFailure(503, _forge_message(r), r.headers.get("retry-after"))
     if r.status_code != 200:
         raise ForgeFailure(502, f"the answer service failed ({r.status_code})")
+    try:
+        content = r.json()["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise ForgeFailure(502, "the answer service returned an invalid response") from None
+    if not isinstance(content, str) or not content.strip():
+        raise ForgeFailure(502, "the answer service returned an empty or invalid answer")
     return Reply(
-        text=r.json()["choices"][0]["message"]["content"] or "",
+        text=content,
         backend=r.headers.get("x-forge-backend", "unknown"),
         cache=r.headers.get("x-forge-cache", "miss"),
     )
@@ -95,6 +101,9 @@ async def complete(
 
 def _forge_message(r: httpx.Response) -> str:
     try:
-        return r.json()["error"]["message"]
-    except Exception:
-        return f"the answer service is busy ({r.status_code})"
+        message = r.json()["error"]["message"]
+        if isinstance(message, str) and message.strip():
+            return message
+    except (ValueError, KeyError, TypeError):
+        pass
+    return f"the answer service is busy ({r.status_code})"

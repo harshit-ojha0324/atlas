@@ -1,7 +1,7 @@
 """The RAG app's security layer (backend/security/), ported for /ask.
 
 - PII in the question and history is redacted before it reaches forge.
-- A question that looks like a prompt injection is refused; earlier user turns
+- A question that looks like a prompt injection is refused; earlier turns
   that do are dropped from the history.
 - Retrieved chunks that look like an injection are kept out of the prompt:
   indirect injection through an uploaded document, which the RAG app's regex
@@ -45,7 +45,12 @@ SECRET_PATTERNS = {
     "PASSWORD": re.compile(r"(password|passwd|pwd)[\"']?\s*[:=]\s*[\"']?([^\s\"']+)", re.IGNORECASE),
     "TOKEN": re.compile(r"(token|auth)[\"']?\s*[:=]\s*[\"']?([a-zA-Z0-9-_\.]{8,})", re.IGNORECASE),
     "AWS_KEY": re.compile(r"AKIA[0-9A-Z]{16}"),
-    "PRIVATE_KEY": re.compile(r"-----BEGIN (RSA |DSA |EC )?PRIVATE KEY-----"),
+    # Mask the entire PEM, including a truncated block with no closing marker.
+    # Replacing only its header leaves the recoverable key material in the reply.
+    "PRIVATE_KEY": re.compile(
+        r"-----BEGIN (?P<key_type>(?:(?:RSA|DSA|EC|OPENSSH|ENCRYPTED) )?PRIVATE KEY)-----"
+        r"[\s\S]*?(?:-----END (?P=key_type)-----|\Z)"
+    ),
 }
 
 
