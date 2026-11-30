@@ -70,8 +70,8 @@ All ports are bound to localhost.
 The API serves a web interface at `/`, so it shares the API's origin and needs no CORS setup.
 
 - **Sign in** with a workspace's API key. The key is kept for the browser tab only and cleared when it closes.
-- **Ask** answers questions and keeps the conversation for follow-ups. On wide screens the sources sit beside the answer. Each `[n]` citation opens and highlights the passage it came from, and passages the answer didn't cite are collapsed and dimmed. Any security notes and the model that answered are shown with the answer. Suggestion cards start a question for you to finish with a topic.
-- **Library** shows document and passage counts, search and a status filter. New uploads show as processing and switch to ready (or failed, with the reason) on their own.
+- **Ask** answers questions and keeps the conversation for follow-ups. On wide screens the sources sit beside the answer. Each `[n]` citation opens and highlights the passage it came from, and passages the answer didn't cite are collapsed and dimmed. Any security notes and the model that answered are shown with the answer, and **Copy** copies it. **New** starts a fresh conversation. Suggestion cards start a question for you to finish with a topic.
+- **Library** shows document and passage counts, a search you can clear, and a status filter. New uploads show as processing and switch to ready (or failed, with the reason) on their own. An empty library is told apart from one whose documents are still processing or failed.
 - **Gateway** shows the workspace's token use and rate limits right now, whether forge's primary model is in use, the last 7 days of answers (by model, from cache, declined, failed, and how long they took), and how to connect over REST and MCP.
 - **System** shows live readiness for Postgres, Redis and forge, the workers alive, the workspace's processing queue and security events, the recorded results of `make verify`, and the known limits.
 
@@ -83,7 +83,7 @@ The sign-in screen also hides an easter egg.
 
 <img src="docs/images/ui-library.png" alt="Library: counts, an upload area, a note on what happens to a PDF, and a list with three documents ready and a fourth processing" width="720">
 
-<img src="docs/images/ui-gateway.png" alt="Gateway page: token use, rate limits, primary model status and the last 7 days of answers" width="720">
+<img src="docs/images/ui-gateway.png" alt="Gateway page: token use, rate limits, the primary model skipped so Gemini answers, and the last 7 days of answers" width="720">
 
 <img src="docs/images/ui-system.png" alt="System page: services reachable, workers alive, the processing queue, security events and recorded check results" width="720">
 
@@ -174,11 +174,11 @@ If the best passage scores below 0.25 cosine similarity (`ASK_MIN_SCORE`), atlas
 On `/ask`:
 
 - PII. Email addresses, phone numbers, SSNs and card numbers are redacted from the question and history before they reach the model.
-- Injection. Questions that look like prompt-injection attempts are rejected with `400`. Such turns in the history are dropped instead.
-- Planted instructions. Retrieved passages containing instructions aimed at the model are excluded from the prompt (indirect injection through uploaded documents). Extra passages are retrieved so the context isn't reduced.
-- Credentials. API keys, passwords and tokens in answers are masked.
+- Injection. Questions that look like prompt-injection attempts are rejected with `400`. Such turns in the history are dropped instead, whichever role the client labels them with, and a follow-up rewritten by the model is checked again before it's used.
+- Planted instructions. Retrieved passages containing instructions aimed at the model, in their text or their file name, are excluded from the prompt (indirect injection through uploaded documents). Extra passages are retrieved so the context isn't reduced.
+- Credentials. API keys, passwords, tokens and whole private-key blocks in answers are masked.
 
-Each action is reported in `security_warnings` and counted in the `security_events_total` metric. Raw text is never logged. Detection is pattern-based; see [Limitations](#limitations).
+Each action is reported in `security_warnings` and counted in the `security_events_total` metric. Raw text is never logged. A missing API key gets `401`, blank questions and searches are rejected before any embedding, and a malformed reply from the model becomes a `502`. Detection is pattern-based; see [Limitations](#limitations).
 
 ### Rate limits
 
@@ -221,13 +221,14 @@ make verify                # tests, eval and drills; records the results shown o
 | Check | What it verifies | Latest result |
 |---|---|---|
 | Tests | Tenant isolation, worker delivery guarantees, queue recovery, PDF resource limits, fairness, `/ask` and its security layer, rate limits, MCP tools | 164 passing on Linux |
+| Browser tests (`frontend/tests`) | The interface against the production build with API fixtures: each page with its loading, empty and error states, both themes, layouts from 320px wide, stale responses across sign-out | 163 smoke checks, 28 reliability checks, 6 session tests |
 | `make eval` | 12 questions over a 10-page handbook, end to end: retrieval of the right page, answers grounded in it, and declining out-of-scope questions. Gate: 85%. | 100% relevance (hit@4), 100% grounded, hit@1 8/9 |
 | `make eval` with `--judge-answers`, on Gemini | As above, and each answer must state the gold fact and cite the source on the right page as `[n]`. Needs a real model (see Quick start); not run in CI. | 9/9 answers correct, each citing the right page; 3/3 out-of-scope declined without a model call |
 | `make drill` | Kills the worker mid-document with `SIGKILL`, restarts it, and compares the result with an undisturbed run | Indexed once: same 562 chunks, no duplicates |
 | `make drill-fairness` | A one-page upload from tenant B while tenant A has six large documents queued | B waited 7.1s (44.2s with a single shared queue) |
 | `make bench` | 50 searches and 10 questions per second for 60s. Gate: under 1% errors, p95 under 250 ms and 500 ms. | 0 errors in 3,599 requests; p95 24 ms (`/search`), 31 ms (`/ask`). See [benchmarks/2026-10-28](benchmarks/2026-10-28). |
 
-Database tests run against a real pgvector instance. CI runs lint and tests, then starts the full stack and gates on the evaluation, both drills and the benchmark.
+Database tests run against a real pgvector instance. CI runs lint and tests, builds the interface and runs the browser tests, then starts the full stack and gates on the evaluation, both drills and the benchmark.
 
 ### Sample runs
 
@@ -252,6 +253,7 @@ The load test on a GitHub-hosted runner ([CI run 40813987003](https://github.com
 - CI runs against mock models, so it gates retrieval and grounding but not answer content. Answer content is checked with `--judge-answers` against a real model, run manually (last result: 9/9 on `gemini-flash-lite-latest`). The evaluation set is 12 questions over one short document.
 - Each document is embedded twice during ingestion (per sentence for chunking, then per chunk).
 - Fair scheduling is per document; a very large PDF occupies a worker until it finishes.
+- Whole-document questions ("summarize this") are answered from 12 passages spread through the document, a sample rather than a full read, and are recognised from a word list.
 - PII and injection detection are pattern-based. Ten-digit numbers such as order IDs are redacted as phone numbers.
 - `/ask` does not stream responses.
 - The web interface's browser tests run in CI against the production build with isolated API fixtures. They cover interface behavior and API contracts; the stack job separately verifies ingestion and retrieval. See [frontend test instructions](frontend/tests/README.md).
