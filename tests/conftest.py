@@ -128,6 +128,12 @@ async def env(database):
     await engine.dispose()
 
 
+def sse(pieces: list[str], done: bool = True) -> bytes:
+    """An OpenAI-style SSE body that streams these pieces of text exactly as given."""
+    lines = [f"data: {json.dumps({'choices': [{'delta': {'content': p}}]})}\n\n" for p in pieces]
+    return ("".join(lines) + ("data: [DONE]\n\n" if done else "")).encode()
+
+
 @pytest.fixture
 def forge():
     """Mock forge. Records every chat request; answers follow-up rewrites with ZEBRA."""
@@ -144,6 +150,16 @@ def forge():
         )
         prompt = body["messages"][0]["content"]
         text = ZEBRA if prompt.rstrip().endswith("Standalone Question:") else "grounded answer [p1]"
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                content=sse([w + " " for w in text.split(" ")[:-1]] + text.split(" ")[-1:]),
+                headers={
+                    "content-type": "text/event-stream",
+                    "x-forge-backend": "vllm",
+                    "x-forge-cache": "miss",
+                },
+            )
         return httpx.Response(
             200,
             json={"choices": [{"message": {"role": "assistant", "content": text}}]},

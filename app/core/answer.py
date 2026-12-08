@@ -11,6 +11,8 @@ Prompts are the RAG app's (backend/agents/prompt_templates.py): SYSTEM rules
 above delimited context and question, both labelled untrusted data.
 """
 
+import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import httpx
@@ -69,23 +71,33 @@ def format_history(history: list[dict]) -> str:
     return "\n".join(f"{'Human' if m['role'] == 'user' else 'Assistant'}: {m['content']}" for m in history)
 
 
-async def complete(
-    client: httpx.AsyncClient, forge_key: str, tenant_id: int, model: str, prompt: str
-) -> Reply:
-    try:
-        r = await client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {forge_key}", "X-Forge-Subtenant": str(tenant_id)},
-            json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0},
-        )
-    except httpx.HTTPError:
-        raise ForgeFailure(502, "the answer service is unreachable")
+def _request(forge_key: str, tenant_id: int, model: str, prompt: str, stream: bool = False) -> dict:
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0}
+    if stream:
+        body["stream"] = True  # still temperature 0, so forge caches the finished answer
+    return {
+        "headers": {"Authorization": f"Bearer {forge_key}", "X-Forge-Subtenant": str(tenant_id)},
+        "json": body,
+    }
+
+
+def _raise_for_status(r: httpx.Response) -> None:
     if r.status_code == 429:  # quota exhausted or this tenant's queue is full: forge says when to retry
         raise ForgeFailure(429, _forge_message(r), r.headers.get("retry-after"))
     if r.status_code == 503:
         raise ForgeFailure(503, _forge_message(r), r.headers.get("retry-after"))
     if r.status_code != 200:
         raise ForgeFailure(502, f"the answer service failed ({r.status_code})")
+
+
+async def complete(
+    client: httpx.AsyncClient, forge_key: str, tenant_id: int, model: str, prompt: str
+) -> Reply:
+    try:
+        r = await client.post("/v1/chat/completions", **_request(forge_key, tenant_id, model, prompt))
+    except httpx.HTTPError:
+        raise ForgeFailure(502, "the answer service is unreachable")
+    _raise_for_status(r)
     try:
         content = r.json()["choices"][0]["message"]["content"]
     except (ValueError, KeyError, IndexError, TypeError):
@@ -97,6 +109,50 @@ async def complete(
         backend=r.headers.get("x-forge-backend", "unknown"),
         cache=r.headers.get("x-forge-cache", "miss"),
     )
+
+
+async def open_stream(
+    client: httpx.AsyncClient, forge_key: str, tenant_id: int, model: str, prompt: str
+) -> httpx.Response:
+    """forge's answer as an open SSE response, once forge has accepted the request.
+    The caller reads it with deltas() and must close it."""
+    request = client.build_request(
+        "POST", "/v1/chat/completions", **_request(forge_key, tenant_id, model, prompt, True)
+    )
+    try:
+        r = await client.send(request, stream=True)
+    except httpx.HTTPError:
+        raise ForgeFailure(502, "the answer service is unreachable")
+    if r.status_code != 200:
+        try:
+            await r.aread()
+        finally:
+            await r.aclose()
+        _raise_for_status(r)
+    return r
+
+
+async def deltas(r: httpx.Response) -> AsyncIterator[str]:
+    """The answer's text as forge streams it. Raises ForgeFailure if the stream
+    breaks or ends without [DONE]: a cut-off answer must not pass for a whole one."""
+    try:
+        async for line in r.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                return
+            try:
+                choices = json.loads(data).get("choices") or []
+            except (ValueError, AttributeError):
+                raise ForgeFailure(502, "the answer service returned an invalid response") from None
+            for choice in choices:
+                text = ((choice or {}).get("delta") or {}).get("content")
+                if isinstance(text, str) and text:
+                    yield text
+    except httpx.HTTPError:
+        raise ForgeFailure(502, "the answer service stopped before the answer finished") from None
+    raise ForgeFailure(502, "the answer service stopped before the answer finished")
 
 
 def _forge_message(r: httpx.Response) -> str:

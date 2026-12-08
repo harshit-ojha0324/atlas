@@ -69,6 +69,14 @@ def is_injection(text: str) -> bool:
     return INJECTION.search(text) is not None
 
 
+def releasable(partial: str) -> str:
+    """The part of an answer still being written that's safe to show: everything
+    up to its last whitespace, credentials masked. The word in progress is held
+    back, so a credential is never shown before it's whole enough to match."""
+    end = max(partial.rfind(c) for c in " \t\r\n") + 1
+    return filter_output(partial[:end])[0]
+
+
 def filter_output(text: str) -> tuple[str, list[str]]:
     """Mask credentials in a model answer; return the new text and what was masked."""
     found = []
