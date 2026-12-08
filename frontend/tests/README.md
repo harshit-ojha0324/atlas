@@ -40,7 +40,7 @@ security warnings, rate limits, document search/status filters, invalid and
 oversized files, multipart upload, processing polls, drag-and-drop concurrency,
 delete cancellation/success/failure, connectivity recovery, outages on first
 load, empty states, conversation retention between sections, answer placement,
-formatting and announcement, citations that open their source and return,
+formatting and announcement, streamed answers, Stop and broken streams, citations that open their source and return,
 retained failed questions, view URLs with Back,
 reload and per-view scroll, starter cards staying clear of the composer from
 600 to 1080 pixels tall, live numbers on Gateway and System with unknowns shown as unknown, the seven-click easter egg

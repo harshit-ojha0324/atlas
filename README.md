@@ -70,7 +70,7 @@ All ports are bound to localhost.
 The API serves a web interface at `/`, so it shares the API's origin and needs no CORS setup.
 
 - **Sign in** with a workspace's API key. The key is kept for the browser tab only and cleared when it closes.
-- **Ask** answers questions and keeps the conversation for follow-ups. On wide screens the sources sit beside the answer. Each `[n]` citation opens and highlights the passage it came from, and passages the answer didn't cite are collapsed and dimmed. Any security notes and the model that answered are shown with the answer, and **Copy** copies it. **New** starts a fresh conversation. Suggestion cards start a question for you to finish with a topic.
+- **Ask** answers questions as they're written, with **Stop** to cut an answer short, and keeps the conversation for follow-ups. On wide screens the sources sit beside the answer. Each `[n]` citation opens and highlights the passage it came from, and passages the answer didn't cite are collapsed and dimmed. Any security notes and the model that answered are shown with the answer, and **Copy** copies it. **New** starts a fresh conversation. Suggestion cards start a question for you to finish with a topic.
 - **Library** shows document and passage counts, a search you can clear, and a status filter. New uploads show as processing and switch to ready (or failed, with the reason) on their own. An empty library is told apart from one whose documents are still processing or failed.
 - **Gateway** shows the workspace's token use and rate limits right now, whether forge's primary model is in use, the last 7 days of answers (by model, from cache, declined, failed, and how long they took), and how to connect over REST and MCP.
 - **System** shows live readiness for Postgres, Redis and forge, the workers alive, the workspace's processing queue and security events, the recorded results of `make verify`, and the known limits.
@@ -103,6 +103,7 @@ All endpoints except health checks require an `X-API-Key` header.
 | `DELETE /documents/{id}` | Delete a document and its chunks. |
 | `POST /search` | `{query, k}`: the `k` nearest passages (default 4, max 20) with document, page and similarity score. |
 | `POST /ask` | `{question, history?, k?}`: an answer with cited sources: a citation like `[1]` is the first entry in `sources`. With `history`, the question is treated as a follow-up. The response includes `security_warnings` and `forge_backend` (the model that answered, or `cache`). |
+| `POST /ask/stream` | The same request and checks as `/ask`, answered with server-sent events as the answer is written: `sources`, then `delta` (text to append) or `replace` (all the text so far, when masking changed what was already sent), and finally `done` (the body `/ask` returns) or `error` (`{detail}`). Problems found before the answer starts are ordinary HTTP errors. |
 | `GET /gateway` | This tenant's token quota and rate limits, forge's breaker state, and its last 7 days of answers and their latency. A value that can't be read is `null`. |
 | `GET /system` | Workers alive, this tenant's ingest queue, document totals and security events, and the recorded results of `make verify`. A value that can't be read is `null`. |
 | `GET /healthz`, `/readyz`, `/metrics` | Liveness, readiness (Postgres and Redis), Prometheus metrics. |
@@ -165,7 +166,7 @@ Documents are split into semantic chunks: sentences are embedded, and a new chun
 
 ### Answering
 
-`/ask` calls forge at temperature 0 with atlas's one forge key, marked `delegate: true` in forge's configuration, and names the tenant in `X-Forge-Subtenant`. forge therefore applies quotas, fair queueing and caching per tenant, with nothing to provision when a tenant is created or deleted. forge trusts atlas to name tenants correctly, so that key must stay on the server. The cache key covers the full prompt, including retrieved passages, so re-indexing a document invalidates cached answers. Follow-up questions are first rewritten into standalone questions. Questions about a whole document ("summarize this", "what is my document about") name no topic for search to match, so they also get 12 passages spaced evenly through the tenant's newest documents.
+`/ask` and `/ask/stream` call forge at temperature 0 with atlas's one forge key, marked `delegate: true` in forge's configuration, and names the tenant in `X-Forge-Subtenant`. forge therefore applies quotas, fair queueing and caching per tenant, with nothing to provision when a tenant is created or deleted. forge trusts atlas to name tenants correctly, so that key must stay on the server. The cache key covers the full prompt, including retrieved passages, so re-indexing a document invalidates cached answers. Follow-up questions are first rewritten into standalone questions. Questions about a whole document ("summarize this", "what is my document about") name no topic for search to match, so they also get 12 passages spaced evenly through the tenant's newest documents.
 
 If the best passage scores below 0.25 cosine similarity (`ASK_MIN_SCORE`), atlas answers that the documents don't cover the question without calling the model. The threshold sits between the scores of answerable (0.42–0.72) and unanswerable (0.04–0.16) questions in the evaluation set.
 
@@ -176,7 +177,7 @@ On `/ask`:
 - PII. Email addresses, phone numbers, SSNs and card numbers are redacted from the question and history before they reach the model.
 - Injection. Questions that look like prompt-injection attempts are rejected with `400`. Such turns in the history are dropped instead, whichever role the client labels them with, and a follow-up rewritten by the model is checked again before it's used.
 - Planted instructions. Retrieved passages containing instructions aimed at the model, in their text or their file name, are excluded from the prompt (indirect injection through uploaded documents). Extra passages are retrieved so the context isn't reduced.
-- Credentials. API keys, passwords, tokens and whole private-key blocks in answers are masked.
+- Credentials. API keys, passwords, tokens and whole private-key blocks in answers are masked. `/ask/stream` sends text only up to the last whitespace, masked, so a credential is never shown before it's complete enough to match.
 
 Each action is reported in `security_warnings` and counted in the `security_events_total` metric. Raw text is never logged. A missing API key gets `401`, blank questions and searches are rejected before any embedding, and a malformed reply from the model becomes a `502`. Detection is pattern-based; see [Limitations](#limitations).
 
@@ -255,7 +256,7 @@ The load test on a GitHub-hosted runner ([CI run 40813987003](https://github.com
 - Fair scheduling is per document; a very large PDF occupies a worker until it finishes.
 - Whole-document questions ("summarize this") are answered from 12 passages spread through the document, a sample rather than a full read, and are recognised from a word list.
 - PII and injection detection are pattern-based. Ten-digit numbers such as order IDs are redacted as phone numbers.
-- `/ask` does not stream responses.
+- `/ask` and the MCP `ask` tool return the whole answer at once; only `/ask/stream` streams. Gemini Flash-Lite sends short answers in a few large pieces, so streaming mostly helps with long answers.
 - The web interface's browser tests run in CI against the production build with isolated API fixtures. They cover interface behavior and API contracts; the stack job separately verifies ingestion and retrieval. See [frontend test instructions](frontend/tests/README.md).
 - There is no command to delete a tenant.
 - Every tenant gets the same forge quota and weight, set on atlas's entry in forge's tenants file.
