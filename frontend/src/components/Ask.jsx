@@ -10,15 +10,15 @@ import {
   Copy,
   FileText,
   Layers,
-  Loader,
   Plus,
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Square,
 } from 'lucide-react';
 import Sphere from './Sphere';
 import Stats from './Stats';
-import api, { BACKENDS } from '../services/api';
+import { BACKENDS, streamEvents } from '../services/api';
 import { useCopy, useTheme } from '../theme';
 
 // The API accepts up to 20 history messages (10 question-answer turns) of up to
@@ -216,7 +216,7 @@ function Turn({ turn }) {
         <span>ATLAS</span>
         <span className="response-line" />
       </div>
-      {turn.pending ? (
+      {turn.pending && !turn.answer ? (
         <div className="answer-loading">
           <p className="thinking">
             <Sphere className="sphere-turning" strokeWidth={5} />
@@ -233,8 +233,11 @@ function Turn({ turn }) {
               {turn.answer}
             </p>
           ) : (
-            <motion.div className="answer" {...RISE}>
-              <Prose text={turn.answer} cite={cite} />
+            <motion.div className={turn.pending ? 'answer writing' : 'answer'} {...RISE}>
+              <Prose text={turn.answer || ''} cite={cite} />
+              {turn.stopped && (
+                <p className="answer-stopped">{turn.answer ? 'Stopped.' : 'Stopped before an answer was written.'}</p>
+              )}
             </motion.div>
           )}
 
@@ -295,7 +298,7 @@ function Turn({ turn }) {
                     : `Answered by ${BACKENDS[turn.backend] ?? turn.backend}`}
                 </p>
               )}
-              {!turn.error && turn.answer && (
+              {!turn.error && !turn.pending && turn.answer && (
                 <button
                   type="button"
                   className={copied ? 'copy-answer copied' : 'copy-answer'}
@@ -326,6 +329,7 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
   const threadRef = useRef(null);
   const inputRef = useRef(null);
   const submitLock = useRef(false);
+  const answering = useRef(null); // the AbortController of the answer being written
   const busy = turns.some((t) => t.pending);
   const unfinished = STARTERS.some(([, , , starter]) => input === starter); // a card's starter, no topic yet
 
@@ -333,10 +337,28 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
     onStateChange({ busy, hasThread: turns.length > 0 });
   }, [busy, turns.length, onStateChange]);
 
-  // Bring the newest question to the top, so a long answer is read from its start.
+  // Bring the newest question to the top, so a long answer is read from its start,
+  // and keep it there as the answer is written: the page may only grow tall enough
+  // partway through. Scrolling by hand lets go of it.
+  const following = useRef(false);
   useEffect(() => {
+    if (!turns.length) return;
+    following.current = true;
     threadRef.current?.lastElementChild?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
+    const letGo = (e) => {
+      if (e.type !== 'keydown' || /^(Page(Up|Down)|Home|End|Arrow(Up|Down)| )$/.test(e.key)) following.current = false;
+    };
+    const events = ['wheel', 'touchmove', 'keydown'];
+    events.forEach((name) => window.addEventListener(name, letGo, { passive: true }));
+    return () => events.forEach((name) => window.removeEventListener(name, letGo));
+  }, [turns.length]);
+  useEffect(() => {
+    if (following.current) threadRef.current?.lastElementChild?.scrollIntoView({ behavior: 'instant', block: 'start' });
+    if (!turns.at(-1)?.pending) following.current = false;
   }, [turns]);
+
+  // Leaving the view or signing out stops an answer no one will see.
+  useEffect(() => () => answering.current?.abort(), []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -346,7 +368,7 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
 
     // earlier turns let a follow-up ("and for contractors?") be understood
     const history = turns
-      .filter((t) => !t.error && !t.pending)
+      .filter((t) => !t.error && !t.pending && !t.stopped)
       .slice(-MAX_TURNS)
       .flatMap((t) => [
         { role: 'user', content: t.question.slice(0, MAX_CHARS) },
@@ -354,34 +376,57 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
       ]);
 
     setInput('');
-    setTurns((prev) => [...prev, { question, pending: true }]);
-    let done;
+    setTurns((prev) => [...prev, { question, pending: true, answer: '' }]);
+    const update = (change) => setTurns((prev) => [...prev.slice(0, -1), { ...prev[prev.length - 1], ...change }]);
+    const controller = new AbortController();
+    answering.current = controller;
+    let text = '';
+    let finished = null;
+    let failure = null;
     try {
-      const data = await api('/ask', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question, history }),
-      });
-      done = {
-        question,
-        answer: data.answer,
-        sources: data.sources,
-        warnings: data.security_warnings,
-        backend: data.forge_backend,
-      };
+      await streamEvents(
+        '/ask/stream',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question, history }),
+          signal: controller.signal,
+        },
+        (name, data) => {
+          if (name === 'sources') update({ sources: data.sources });
+          else if (name === 'delta' || name === 'replace') {
+            text = name === 'delta' ? text + data.text : data.text;
+            update({ answer: text });
+          } else if (name === 'done') finished = data;
+          else if (name === 'error') failure = data.detail;
+        },
+      );
+      if (!finished && !failure) failure = 'the answer stopped before it finished. Try again.';
     } catch (error) {
-      setInput((typed) => typed || question); // ready to ask again, unless they've moved on
-      done = {
-        question,
-        answer: error.detail
-          ? sentence(error.detail)
-          : 'The question couldn’t be answered. Try again in a moment.',
-        error: true,
-      };
+      if (controller.signal.aborted) {
+        update({ pending: false, stopped: true });
+      } else if (error.name !== 'AbortError') {
+        failure = error.detail || 'The question couldn’t be answered. Try again in a moment.';
+      }
+    } finally {
+      answering.current = null;
+      submitLock.current = false;
     }
-    setTurns((prev) => [...prev.slice(0, -1), done]);
-    submitLock.current = false;
+    if (finished) {
+      update({
+        pending: false,
+        answer: finished.answer,
+        sources: finished.sources,
+        warnings: finished.security_warnings,
+        backend: finished.forge_backend,
+      });
+    } else if (failure) {
+      setInput((typed) => typed || question); // ready to ask again, unless they've moved on
+      update({ pending: false, error: true, answer: sentence(failure), sources: undefined });
+    }
   };
+
+  const stop = () => answering.current?.abort();
 
   // Focus stays in the composer, so answers are read out from a region that is
   // always mounted. Errors announce themselves with role="alert".
@@ -390,7 +435,9 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
     ? ''
     : last.pending
       ? 'Reading your documents…'
-      : `Answer ready. ${last.answer.replace(new RegExp(`\\s*${CITATION.source}`, 'g'), '').replace(/[*`#]/g, '')}`;
+      : last.stopped
+        ? 'Answer stopped.'
+        : `Answer ready. ${last.answer.replace(new RegExp(`\\s*${CITATION.source}`, 'g'), '').replace(/[*`#]/g, '')}`;
 
   const processing = documents.some((doc) => doc.status === 'pending');
   const firstDocument = !readyCount && loaded && (
@@ -531,14 +578,20 @@ function Ask({ documents, readyCount, loading, loaded, onOpenLibrary, onStateCha
             }
             disabled={readyCount === 0 || loading}
           />
-          <button
-            className="btn ask-submit"
-            type="submit"
-            disabled={busy || !input.trim() || unfinished || readyCount === 0}
-            aria-label={busy ? 'Answer in progress' : 'Ask Atlas'}
-          >
-            {busy ? <Loader size={19} className="spin" /> : <ArrowUp size={20} />}
-          </button>
+          {busy ? (
+            <button className="btn ask-submit stop" type="button" onClick={stop} aria-label="Stop answering">
+              <Square size={16} fill="currentColor" />
+            </button>
+          ) : (
+            <button
+              className="btn ask-submit"
+              type="submit"
+              disabled={!input.trim() || unfinished || readyCount === 0}
+              aria-label="Ask Atlas"
+            >
+              <ArrowUp size={20} />
+            </button>
+          )}
         </form>
         <div className="composer-meta">
           <span>

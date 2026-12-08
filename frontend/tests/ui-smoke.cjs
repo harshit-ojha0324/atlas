@@ -68,6 +68,10 @@ async function noOverflow(page, label) {
     let deleteError = false;
     let uploadError = false;
     let nextAnswer = null;
+    let askStall = null; // { started, release }: holds the next answer until released
+    let streamBreak = false;
+    const sseOf = (events) =>
+      events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('');
     let forgeDown = false;
     let gatewayStatus = {
       quota: { used_tokens: 1234, daily_token_quota: 200000, remaining_tokens: 198766 },
@@ -105,7 +109,7 @@ async function noOverflow(page, label) {
     await page.route('**/*', async (route) => {
       const request = route.request();
       const url = new URL(request.url());
-      if (!/^\/(documents(?:\/\d+)?|ask|search|readyz|gateway|system)$/.test(url.pathname)) return route.continue();
+      if (!/^\/(documents(?:\/\d+)?|ask(?:\/stream)?|search|readyz|gateway|system)$/.test(url.pathname)) return route.continue();
       const reply = (body, status = 200, headers = {}) =>
         route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body), headers });
       if (url.pathname === '/readyz') return reply({ redis: 'ok', postgres: 'ok', forge: forgeDown ? 'down' : 'ok' });
@@ -120,16 +124,37 @@ async function noOverflow(page, label) {
           );
         return reply(documents);
       }
-      if (url.pathname === '/ask') {
+      if (url.pathname === '/ask/stream') {
         const body = request.postDataJSON();
         check(
           Object.keys(body).sort().join(',') === 'history,question',
           'ask preserves the request contract',
         );
         asks.push(body);
+        if (askStall) {
+          const stalled = askStall;
+          askStall = null;
+          stalled.started();
+          await stalled.release;
+          return route.abort().catch(() => {}); // the page has already stopped listening
+        }
         await new Promise((resolve) => setTimeout(resolve, 250));
         if (askError) return reply({ detail: 'Query rate limit exceeded.' }, 429, { 'Retry-After': '3' });
-        return reply(nextAnswer ?? answer);
+        if (streamBreak) {
+          streamBreak = false;
+          return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sseOf([
+            ['sources', { sources: answer.sources }],
+            ['delta', { text: 'Half an ' }],
+            ['error', { detail: 'the answer service stopped before the answer finished' }],
+          ]) });
+        }
+        const result = nextAnswer ?? answer;
+        const pieces = result.answer.match(/[\s\S]{1,12}/g) ?? [];
+        return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sseOf([
+          ['sources', { sources: result.sources }],
+          ...pieces.map((text) => ['delta', { text }]),
+          ['done', result],
+        ]) });
       }
       if (request.method() === 'POST' && url.pathname === '/documents') {
         uploads++;
@@ -286,11 +311,49 @@ async function noOverflow(page, label) {
       asks[3].history.length === 4 && !asks[3].history.some((item) => item.content === 'One more question'),
       'failed turns are excluded from follow-up history',
     );
+
+    // Stop: the send button becomes Stop while an answer is written.
+    let stallStarted;
+    let releaseStall;
+    const stalled = new Promise((resolve) => { stallStarted = resolve; });
+    askStall = { started: stallStarted, release: new Promise((resolve) => { releaseStall = resolve; }) };
+    await page.getByRole('textbox', { name: 'Your question' }).fill('A slow question');
+    await page.getByRole('textbox', { name: 'Your question' }).press('Enter');
+    await stalled;
+    const stopButton = page.locator('.composer').getByRole('button', { name: 'Stop answering', exact: true });
+    check(await stopButton.isEnabled(), 'while an answer is written, the send button is Stop');
+    await stopButton.click();
+    await visible(page, 'Stopped before an answer was written.');
+    releaseStall();
+    check(
+      (await page.locator('.composer').getByRole('button', { name: 'Ask Atlas', exact: true }).count()) === 1,
+      'stopping gives the question box back',
+    );
+    check(
+      (await page.getByRole('textbox', { name: 'Your question' }).inputValue()) === '',
+      'a stopped question is not put back as a failure would be',
+    );
+
+    // A stream that breaks partway is an error, not half an answer.
+    streamBreak = true;
+    await page.getByRole('textbox', { name: 'Your question' }).fill('A question that breaks');
+    await page.getByRole('textbox', { name: 'Your question' }).press('Enter');
+    await visible(page, 'The answer service stopped before the answer finished');
+    check(
+      (await page.getByRole('textbox', { name: 'Your question' }).inputValue()) === 'A question that breaks',
+      'a broken answer puts the question back to ask again',
+    );
+    check((await page.getByText('Half an', { exact: false }).count()) === 0, 'the half-written answer is not left on screen');
+    await page.getByRole('textbox', { name: 'Your question' }).fill('');
     nextAnswer = { ...answer, answer: Array(14).fill('A long paragraph of the answer, repeated so it runs well past one screen of reading.').join('\n\n') };
     await page.getByRole('textbox', { name: 'Your question' }).fill('Give me the long version.');
     await page.getByRole('textbox', { name: 'Your question' }).press('Enter');
     await page.locator('.answered-by').nth(3).waitFor();
     nextAnswer = null;
+    check(
+      !asks.at(-1).history.some((item) => ['A slow question', 'A question that breaks'].includes(item.content)),
+      'stopped and broken answers are left out of follow-up history',
+    );
     check(
       await page
         .waitForFunction(() => {

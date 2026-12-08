@@ -35,7 +35,7 @@ async function setup(browser, docs = [ready(1, 'Workspace A.pdf')]) {
   await page.route('**/*', async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
-    if (!/^\/(documents(?:\/\d+)?|ask|gateway|system|readyz)$/.test(path)) return route.continue();
+    if (!/^\/(documents(?:\/\d+)?|ask(?:\/stream)?|gateway|system|readyz)$/.test(path)) return route.continue();
     if (path === '/documents' && request.method() === 'GET') {
       if (state.nextList) {
         const delayed = state.nextList;
@@ -54,9 +54,16 @@ async function setup(browser, docs = [ready(1, 'Workspace A.pdf')]) {
       state.docs = state.docs.filter((doc) => String(doc.id) !== path.split('/').pop());
       return route.fulfill({ status: 204 });
     }
-    if (path === '/ask') {
+    if (path === '/ask/stream') {
       state.asks++;
-      return reply(route, { answer: 'The policy allows 25 days.', sources: [], security_warnings: [], forge_backend: 'gemini' });
+      const done = { answer: 'The policy allows 25 days.', sources: [], security_warnings: [], forge_backend: 'gemini' };
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: [['sources', { sources: [] }], ['delta', { text: 'The policy allows ' }], ['done', done]]
+          .map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+          .join(''),
+      });
     }
     if (path === '/gateway') return reply(route, {}, state.gatewayFailure ? 503 : 200);
     if (path === '/readyz') return reply(route, { postgres: 'ok', redis: 'ok', forge: 'ok' });
